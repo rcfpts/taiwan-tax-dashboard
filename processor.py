@@ -57,15 +57,6 @@ COLUMNS = [
     "預算版本", "來源列", "新聞網址", "Excel網址",
 ]
 
-# 財政部固定四表的核心儲存格位置，字母 A=0。
-# 114/12 的年度表頭不同，但這三個欄位位置相同。
-CORE_COLS = {
-    "6820": {"month": 2, "cum": 6, "budget": 11},
-    "6900": {"month": 1, "cum": 5, "budget": 10},
-    "6920": {"month": 1, "cum": 5, "budget": 10},
-    "6951": {"month": 2, "cum": 6, "budget": 11},
-}
-
 
 # ======================================
 # 1. 讀取 XLSX（只用標準函式庫）
@@ -182,34 +173,60 @@ def to_yi(million):
 # 3. 表頭定位（版面改變時明確報錯）
 # ======================================
 
-def _header_text(cells, col):
-    return "".join(
-        re.sub(r"\s+", "", cells.get((r, col), ""))
-        for r in range(0, 7)
-    )
+# 三個核心欄位的表頭文字（清理空白與腳註後必須完全相同，不能只是「包含」，
+# 否則「占本年度預算數比率」會被誤認成「本年度預算數」）。
+# 114 年 12 月的欄名「本年度實徵淨額」視為年末累計；
+# 其餘月份的「本年度累計實徵淨額」也是同一個累計欄位。
+HEADER_LABELS = {
+    "month": ("本月實徵淨額",),
+    "cum": ("本年度累計實徵淨額", "本年度實徵淨額"),
+    "budget": ("本年度預算數",),
+}
+
+# 表頭只會出現在表格最上方的這些列。
+HEADER_ROWS = range(0, 7)
 
 
-def locate_columns(cells, label, code):
-    """只定位四張表每月一致的當月、累計和全年預算。
+def locate_columns(cells, label, code=None):
+    """依表頭文字找出當月、累計和全年預算三個核心欄位。
 
-    114 年 12 月的欄名「本年度實徵淨額」視為年末累計；
-    其餘月份的「本年度累計實徵淨額」也是同一個累計欄位。
-    只對三個核心表頭檢查，不要求年增率、分配預算等附屬欄位。
+    財政部會調整附屬欄位：115 年 11 月起拿掉「占累計分配預算數比率」，
+    讓「本年度預算數」整體左移一欄。所以不能把欄位位置寫死，
+    要每次依表頭文字重新定位。
+
+    仍然維持嚴格：三個表頭必須各自剛好出現一次、且由左到右依序出現，
+    否則停止匯入，避免抓錯金額。年增率、分配預算等附屬欄位一律不管。
     """
-    cols = CORE_COLS[code]
-    labels = {
-        "month": ("本月實徵淨額",),
-        "cum": ("本年度累計實徵淨額", "本年度實徵淨額"),
-        "budget": ("本年度預算數",),
-    }
-    for key, col in cols.items():
-        text = _header_text(cells, col)
-        if not any(expected in text for expected in labels[key]):
+    cols = {}
+    seen = {}
+
+    for key, labels in HEADER_LABELS.items():
+        found = sorted({
+            col for (row, col), value in cells.items()
+            if row in HEADER_ROWS and clean_name(value) in labels
+        })
+
+        if len(found) != 1:
+            for (row, col), value in cells.items():
+                if row in HEADER_ROWS and clean_name(value):
+                    seen[(row, col)] = clean_name(value)
+
             raise ValueError(
-                f"{label} 核心欄 {key}（Excel 第 {col + 1} 欄）表頭不符：{text!r}；"
+                f"{label} 核心欄 {key}（表頭應為 {'／'.join(labels)}）"
+                f"{'找不到' if not found else '出現多次'}：{found}；"
+                f"目前表頭：{[v for _, v in sorted(seen.items())]}；"
                 "暫停匯入以免抓錯金額"
             )
-    return cols.copy()
+
+        cols[key] = found[0]
+
+    if not cols["month"] < cols["cum"] < cols["budget"]:
+        raise ValueError(
+            f"{label} 核心欄順序異常：{cols}（應為 當月 < 累計 < 預算）；"
+            "暫停匯入以免抓錯金額"
+        )
+
+    return cols
 
 
 def find_period(cells):
@@ -492,8 +509,15 @@ def check_month(year, month, tables):
 # 6. 單月 → 輸出列
 # ======================================
 
+# 新聞稿附註提到下列字樣，代表全年預算已改用立法院通過的法定數：
+# 115/9 寫「改依法定數計算」；115/10 起改寫「中央政府法定預算…調增」。
+LEGAL_BUDGET_MARKERS = ("依法定數", "法定預算")
+
+
 def budget_version(notes):
-    return "依法定數" if "依法定數" in notes else "原預算數"
+    if any(marker in notes for marker in LEGAL_BUDGET_MARKERS):
+        return "依法定數"
+    return "原預算數"
 
 
 def parse_month(entry):
